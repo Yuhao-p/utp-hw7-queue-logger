@@ -1,0 +1,71 @@
+name: HW7 queue logger
+
+on:
+  # 12/1 23:17 UTC = 12/2 07:17 台北時間啟動，程式會自己等到07:55才開始記
+  schedule:
+    - cron: "17 23 1 12 *"
+  # 手動測試用：在Actions頁面按 Run workflow
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "測試要記幾分鐘"
+        default: "3"
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Taipei
+
+jobs:
+  test:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record (test)
+        run: python3 queue_logger.py hrs --interval 30 --minutes ${{ inputs.minutes }} --out data/test_$(date +%Y%m%d_%H%M).csv
+      - name: Save to repo
+        if: always()
+        run: |
+          git config user.name "hw7-bot"
+          git config user.email "hw7-bot@users.noreply.github.com"
+          git add data
+          git commit -m "test data" || exit 0
+          git pull --rebase && git push
+
+  morning:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record 07:55-12:32
+        timeout-minutes: 340
+        run: python3 queue_logger.py hrs --start "2026-12-02 07:55" --until "2026-12-02 12:32" --out data/hrs_20261202_am.csv
+      - name: Save to repo
+        if: always()
+        run: |
+          git config user.name "hw7-bot"
+          git config user.email "hw7-bot@users.noreply.github.com"
+          git add data
+          git commit -m "morning data" || exit 0
+          git pull --rebase && git push
+
+  afternoon:
+    needs: morning
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record until 17:05
+        timeout-minutes: 340
+        run: python3 queue_logger.py hrs --until "2026-12-02 17:05" --out data/hrs_20261202_pm.csv
+      - name: Save to repo
+        if: always()
+        run: |
+          git config user.name "hw7-bot"
+          git config user.email "hw7-bot@users.noreply.github.com"
+          git pull --rebase || true
+          git add data
+          git commit -m "afternoon data" || exit 0
+          git pull --rebase && git push
