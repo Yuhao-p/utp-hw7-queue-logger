@@ -20,6 +20,9 @@ HW7 排隊紀錄小工具（CIE 7021 UTP）
   開始紀錄（例：壽司郎台北公館店，門市代號17）：
     caffeinate -i python3 queue_logger.py sushiro --store 17 --interval 60 --minutes 60
 
+  開始紀錄（例：台北市全部壽司郎門市）：
+    caffeinate -i python3 queue_logger.py sushiro --area 台北市 --interval 60 --minutes 60
+
   排定時間跑一整天（例：12/2 07:55到17:05，全部戶所一起記）：
     caffeinate -is python3 queue_logger.py hrs --start "2026-12-02 07:55" --until "2026-12-02 17:05"
     同一個資料夾裡的「HW7_明天自動紀錄.command」雙擊就是跑這一行。
@@ -98,13 +101,14 @@ def sushiro_stores():
     return json.loads(fetch(SUSHIRO_STORES_URL)).get("items", [])
 
 
-def sushiro_called(sid):
-    """回傳目前叫到的號碼（各隊伍合併，用 | 分隔）"""
-    q = json.loads(fetch(SUSHIRO_QUEUE_URL.format(sid=sid))).get("queue", {})
+def sushiro_queue(sid):
+    """回傳 (目前叫到的號碼，用 | 分隔, 原始叫號資料JSON)"""
+    d = json.loads(fetch(SUSHIRO_QUEUE_URL.format(sid=sid)))
+    q = d.get("queue", {})
     nums = []
     for k in ("store_queue", "store_booth_queue", "store_counter_queue", "mixed_queue"):
         nums += [str(x) for x in q.get(k, [])]
-    return "|".join(nums)
+    return "|".join(nums), json.dumps(d.get("raw", q), ensure_ascii=False, separators=(",", ":"))
 
 
 # ---------- 主程式 ----------
@@ -113,7 +117,8 @@ def main():
     ap.add_argument("source", choices=["hrs", "sushiro"])
     ap.add_argument("--list", action="store_true", help="列出可選的戶所或門市")
     ap.add_argument("--office", default="", help="戶所名稱關鍵字，例如 大同區；不填就全部記")
-    ap.add_argument("--store", default="", help="壽司郎門市代號，用 --list 查")
+    ap.add_argument("--store", default="", help="壽司郎門市代號，可用逗號列多間，例如 17,1,5；用 --list 查")
+    ap.add_argument("--area", default="", help="壽司郎縣市，例如 台北市；會記錄該縣市全部門市")
     ap.add_argument("--interval", type=int, default=60, help="幾秒記一次（預設60，請不要低於30）")
     ap.add_argument("--minutes", type=float, default=60, help="總共記幾分鐘（預設60）")
     ap.add_argument("--start", default="", help="幾點開始，例如 \"2026-12-02 07:55\"；不填就馬上開始")
@@ -130,8 +135,9 @@ def main():
                 print(f"{s['store_id']:>4}  {s['area']}  {s['name']}")
         return
 
-    if a.source == "sushiro" and not a.store:
-        sys.exit("請用 --store 指定門市代號，先用 --list 查。")
+    if a.source == "sushiro" and not (a.store or a.area):
+        sys.exit("請用 --store 指定門市代號，或用 --area 指定縣市，先用 --list 查。")
+    want = set(x.strip() for x in a.store.split(",") if x.strip())
     interval = max(a.interval, 30)
 
     fmt = "%Y-%m-%d %H:%M"
@@ -147,7 +153,7 @@ def main():
                 return
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    tag = a.office or a.store or "all"
+    tag = a.office or a.area or a.store.replace(",", "-") or "all"
     here = os.path.dirname(os.path.abspath(__file__))
     out = a.out or os.path.join(here, f"queue_{a.source}_{tag}_{stamp}.csv")
     if os.path.dirname(out):
@@ -159,8 +165,8 @@ def main():
         if a.source == "hrs":
             w.writerow(["time", "office", "counter", "now_serving", "waiting"])
         else:
-            w.writerow(["time", "store", "status", "waiting_groups", "waiting_table",
-                        "waiting_counter", "est_wait_min", "called_numbers"])
+            w.writerow(["time", "store_id", "store", "status", "waiting_groups", "waiting_table",
+                        "waiting_counter", "est_wait_min", "called_numbers", "queue_raw"])
 
     if a.until:
         end = datetime.strptime(a.until, fmt).timestamp()
@@ -178,18 +184,23 @@ def main():
                         print(f"{now}  找不到含「{a.office}」的戶所，請用 --list 確認名稱")
                     for office, counter, serving, waiting in rows:
                         w.writerow([now, office, counter, serving, waiting])
-                        print(f"{now}  {office} {counter}  叫號 {serving}  等待 {waiting}")
+                        print(f"{now}  {office} {counter}  叫號 {serving}  等待 {waiting}", flush=True)
                 else:
-                    s = next((x for x in sushiro_stores() if str(x["store_id"]) == a.store), None)
-                    if s is None:
-                        print(f"{now}  找不到門市代號 {a.store}")
-                    else:
-                        called = sushiro_called(a.store)
-                        w.writerow([now, s["name"], s["store_status"], s["waiting_groups"],
-                                    s["waiting_groups_table"], s["waiting_groups_counter"],
-                                    s["wait_minutes"], called])
-                        print(f"{now}  {s['name']}  等候 {s['waiting_groups']} 組  "
-                              f"預估 {s['wait_minutes']} 分  叫號 {called or '-'}")
+                    picked = [x for x in sushiro_stores()
+                              if str(x["store_id"]) in want or (a.area and x.get("area") == a.area)]
+                    if not picked:
+                        print(f"{now}  找不到指定的門市", flush=True)
+                    for x in picked:
+                        called, raw = "", ""
+                        # 有人排隊或有指定的門市才去抓叫號，避免對網站送太多請求
+                        if x["waiting_groups"] or str(x["store_id"]) in want:
+                            called, raw = sushiro_queue(x["store_id"])
+                        w.writerow([now, x["store_id"], x["name"], x["store_status"], x["waiting_groups"],
+                                    x["waiting_groups_table"], x["waiting_groups_counter"],
+                                    x["wait_minutes"], called, raw])
+                    busy = sorted(picked, key=lambda x: -x["waiting_groups"])[:3]
+                    print(f"{now}  記錄 {len(picked)} 間，最多：" +
+                          "、".join(f"{x['name']} {x['waiting_groups']}組" for x in busy), flush=True)
                 f.flush()
             except Exception as e:  # 網路斷掉就記下來，下一輪再試
                 print(f"{now}  這一筆抓取失敗：{e}")
