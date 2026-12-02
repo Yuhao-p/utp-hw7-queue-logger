@@ -1,0 +1,83 @@
+name: HW7 sushiro logger
+
+# 手動啟動：Actions → HW7 sushiro logger → Run workflow，填日期
+# 會先確認連得到資料來源，等到當天10:50開始記，記到22:10
+# GitHub單一工作最多6小時，所以拆成「等待1、等待2、午餐段、晚餐段」四段接力
+
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "要記錄哪一天（YYYY-MM-DD）"
+        default: "2026-12-03"
+      area:
+        description: "縣市"
+        default: "台北市"
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Taipei
+  DAY: ${{ inputs.day }}
+  AREA: ${{ inputs.area }}
+
+jobs:
+  wait1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: Check data source
+        run: curl -sSf --max-time 20 https://holey.cc/api/stores -o /dev/null && echo "holey.cc OK"
+      - name: Wait (part 1)
+        run: |
+          s=$(( $(date -d "$DAY 10:45" +%s) - $(date +%s) ))
+          [ $s -gt 20700 ] && s=20700
+          echo "sleep $s seconds"; [ $s -gt 0 ] && sleep $s || true
+
+  wait2:
+    needs: wait1
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: Wait (part 2)
+        run: |
+          s=$(( $(date -d "$DAY 10:45" +%s) - $(date +%s) ))
+          [ $s -gt 20700 ] && s=20700
+          echo "sleep $s seconds"; [ $s -gt 0 ] && sleep $s || true
+
+  lunch:
+    needs: wait2
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record 10:50-16:30
+        timeout-minutes: 352
+        run: python3 queue_logger.py sushiro --area "$AREA" --interval 60 --start "$DAY 10:50" --until "$DAY 16:30" --out "data/sushiro_${DAY}_1050_1630.csv"
+      - name: Save to repo
+        if: always()
+        run: |
+          git config user.name "hw7-bot"
+          git config user.email "hw7-bot@users.noreply.github.com"
+          git add data
+          git commit -m "sushiro lunch data $DAY" || exit 0
+          git pull --rebase && git push
+
+  dinner:
+    needs: [wait2, lunch]
+    if: always() && needs.wait2.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record until 22:10
+        timeout-minutes: 352
+        run: python3 queue_logger.py sushiro --area "$AREA" --interval 60 --until "$DAY 22:10" --out "data/sushiro_${DAY}_1630_2210.csv"
+      - name: Save to repo
+        if: always()
+        run: |
+          git config user.name "hw7-bot"
+          git config user.email "hw7-bot@users.noreply.github.com"
+          git pull --rebase || true
+          git add data
+          git commit -m "sushiro dinner data $DAY" || exit 0
+          git pull --rebase && git push
